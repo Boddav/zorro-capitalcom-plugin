@@ -108,6 +108,7 @@
     <ClInclude Include="include\http.h" />
     <ClInclude Include="include\auth.h" />
     <ClInclude Include="include\symbols.h" />
+    <ClInclude Include="include\trading.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="exports.def" />

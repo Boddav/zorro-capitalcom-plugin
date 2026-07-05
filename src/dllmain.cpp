@@ -6,6 +6,7 @@
 #include "json.h"
 #include "auth.h"
 #include "symbols.h"
+#include "trading.h"
 #include <cstdio>
 #include <cstring>
 
@@ -134,7 +135,10 @@ DLLFUNC double BrokerCommand(int Command, intptr_t dwParameter) {
 
         case SET_ORDERTYPE:
             G.orderType = (int)dwParameter;
-            return 1;  // market orders accepted
+            return 1;  // market + GTC pending orders supported
+
+        case DO_CANCEL:
+            return Trading::CancelPending((int)dwParameter);
 
         case SET_PATCH:
         case SET_SLIPPAGE:

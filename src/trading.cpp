@@ -1,4 +1,5 @@
 #include "state.h"
+#include "trading.h"
 #include "http.h"
 #include "json.h"
 #include "logger.h"
@@ -6,6 +7,7 @@
 #include "symbols.h"
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 
 // Poll GET /confirms/{dealReference} until the deal is accepted or rejected.
 // Returns true + fills dealId/level on success.
@@ -43,7 +45,58 @@ static bool WaitConfirm(const std::string& dealRef, std::string& dealId,
     return false;
 }
 
-// Open position: POST /api/v1/positions (market order)
+// Netting account: at most one broker position per epic. Fetch it.
+static bool FetchEpicPosition(const std::string& epic, std::string& dealId,
+                              double& size, int& direction, double& level, double& upl) {
+    HttpResponse resp;
+    if (!Http::ApiRequest(L"GET", "/api/v1/positions", "", resp)) return false;
+    if (resp.status != 200) return false;
+    std::string arr = Json::GetRaw(resp.body, "positions");
+    for (const std::string& elem : Json::ArrayElements(arr)) {
+        if (Json::GetString(elem, "epic") != epic) continue;
+        std::string pos = Json::GetRaw(elem, "position");
+        if (pos.empty()) continue;
+        dealId    = Json::GetString(pos, "dealId");
+        size      = Json::GetNumber(pos, "size");
+        direction = (Json::GetString(pos, "direction") == "SELL") ? 1 : 0;
+        level     = Json::GetNumber(pos, "level");
+        upl       = Json::GetNumber(pos, "upl");
+        return true;
+    }
+    return false;
+}
+
+// After any netting operation the remaining position gets a NEW dealId.
+// Re-point all open (non-pending) trades of this epic at it.
+static void SyncEpicDealId(const std::string& epic) {
+    std::string dealId;
+    double size = 0, level = 0, upl = 0;
+    int direction = 0;
+    if (!FetchEpicPosition(epic, dealId, size, direction, level, upl)) return;
+    CsLock lock(G.csState);
+    for (auto& kv : G.trades) {
+        TradeInfo& t = kv.second;
+        if (t.open && !t.pending && t.epic == epic && t.dealId != dealId) {
+            Logger::Log("SYNC: trade %d dealId %s -> %s", t.zorroId,
+                        t.dealId.c_str(), dealId.c_str());
+            t.dealId = dealId;
+        }
+    }
+}
+
+// Sum of open (non-pending) tracked broker size on this epic
+static double TrackedEpicSize(const std::string& epic, int excludeZorroId = 0) {
+    CsLock lock(G.csState);
+    double sum = 0;
+    for (auto& kv : G.trades) {
+        const TradeInfo& t = kv.second;
+        if (t.open && !t.pending && t.epic == epic && t.zorroId != excludeZorroId)
+            sum += t.size;
+    }
+    return sum;
+}
+
+// Open position (market) or create working order (limit/stop)
 DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
                        double dLimit, double* pPrice, int* pFill) {
     if (!G.loggedIn || !Asset || nAmount == 0) return 0;
@@ -52,22 +105,35 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
     bool isBuy = nAmount > 0;
     double size = fabs((double)nAmount) * G.amountPerLot;
 
-    if (dLimit > 0.0)
-        Logger::LogDiag("CapitalCom: entry limit not supported in v1, market order sent (%s)", epic.c_str());
-
     char body[512];
-    int len = sprintf_s(body, "{\"epic\":\"%s\",\"direction\":\"%s\",\"size\":%.6f",
+    int len;
+    bool isPendingOrder = dLimit > 0.0;
+
+    if (isPendingOrder) {
+        // Entry limit -> working order. Capital.com type: LIMIT = better than
+        // market (buy below / sell above), STOP = worse than market.
+        MarketInfo info;
+        const char* type = "LIMIT";
+        if (Symbols::FetchMarket(epic, info)) {
+            double mkt = isBuy ? info.offer : info.bid;
+            if ((isBuy && dLimit >= mkt) || (!isBuy && dLimit <= mkt))
+                type = "STOP";
+        }
+        len = sprintf_s(body, "{\"epic\":\"%s\",\"direction\":\"%s\",\"size\":%.6f,\"level\":%.6f,\"type\":\"%s\"",
+                        epic.c_str(), isBuy ? "BUY" : "SELL", size, dLimit, type);
+    } else {
+        len = sprintf_s(body, "{\"epic\":\"%s\",\"direction\":\"%s\",\"size\":%.6f",
                         epic.c_str(), isBuy ? "BUY" : "SELL", size);
-    if (dStopDist > 0.0) {
-        // Zorro passes stop distance; Capital.com accepts stopDistance directly
-        len += sprintf_s(body + len, sizeof(body) - len, ",\"stopDistance\":%.6f", dStopDist);
     }
+    if (dStopDist > 0.0)
+        len += sprintf_s(body + len, sizeof(body) - len, ",\"stopDistance\":%.6f", dStopDist);
     sprintf_s(body + len, sizeof(body) - len, "}");
 
     Utils::RateLimit(G.lastOrderMs, ORDER_GAP_MS);  // API: 1 order / 0.1s
 
+    const char* endpoint = isPendingOrder ? "/api/v1/workingorders" : "/api/v1/positions";
     HttpResponse resp;
-    if (!Http::ApiRequest(L"POST", "/api/v1/positions", body, resp)) return 0;
+    if (!Http::ApiRequest(L"POST", endpoint, body, resp)) return 0;
     if (resp.status != 200) {
         Logger::ToZorro("CapitalCom: open %s failed (HTTP %d): %.200s",
                         epic.c_str(), resp.status, resp.body.c_str());
@@ -95,18 +161,26 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
         t.size = size;
         t.nLots = abs(nAmount);
         t.direction = isBuy ? 0 : 1;
-        t.openPrice = level;
+        t.openPrice = isPendingOrder ? dLimit : level;
+        t.pending = isPendingOrder;
         G.trades[zorroId] = t;
     }
 
-    if (pPrice) *pPrice = level;
-    if (pFill)  *pFill = nAmount;   // market order: fully filled
-    Logger::Log("BUY2: %s %s size=%.4f -> dealId=%s level=%.5f zorroId=%d",
-                isBuy ? "BUY" : "SELL", epic.c_str(), size, dealId.c_str(), level, zorroId);
+    if (isPendingOrder) {
+        if (pPrice) *pPrice = dLimit;
+        if (pFill)  *pFill = 0;   // not filled yet - Zorro keeps it pending
+        Logger::Log("BUY2: pending %s %s size=%.4f level=%.5f -> orderId=%s zorroId=%d",
+                    isBuy ? "BUY" : "SELL", epic.c_str(), size, dLimit, dealId.c_str(), zorroId);
+    } else {
+        if (pPrice) *pPrice = level;
+        if (pFill)  *pFill = abs(nAmount);   // market order: fully filled
+        Logger::Log("BUY2: %s %s size=%.4f -> dealId=%s level=%.5f zorroId=%d",
+                    isBuy ? "BUY" : "SELL", epic.c_str(), size, dealId.c_str(), level, zorroId);
+    }
     return zorroId;
 }
 
-// Close position: DELETE /api/v1/positions/{dealId}
+// Close position (full/partial) or cancel pending working order
 DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
                         double* pClose, double* pCost, double* pProfit, int* pFill) {
     TradeInfo trade;
@@ -121,56 +195,121 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
     }
     if (!trade.open) return nTradeID;  // already closed
 
-    if (abs(nAmount) < trade.nLots)
-        Logger::LogDiag("CapitalCom: partial close not supported, closing full position %s", trade.dealId.c_str());
+    // Pending working order -> cancel
+    if (trade.pending) {
+        Utils::RateLimit(G.lastOrderMs, ORDER_GAP_MS);
+        HttpResponse resp;
+        if (!Http::ApiRequest(L"DELETE", "/api/v1/workingorders/" + trade.dealId, "", resp))
+            return 0;
+        if (resp.status != 200 && resp.status != 404) {
+            Logger::ToZorro("CapitalCom: cancel order %s failed (HTTP %d)",
+                            trade.dealId.c_str(), resp.status);
+            return 0;
+        }
+        CsLock lock(G.csState);
+        auto it = G.trades.find(nTradeID);
+        if (it != G.trades.end()) it->second.open = false;
+        Logger::Log("SELL2: cancelled pending order %d (%s)", nTradeID, trade.dealId.c_str());
+        return nTradeID;
+    }
+
+    int closeLots = abs(nAmount);
+    if (closeLots > trade.nLots) closeLots = trade.nLots;
+    bool fullClose = closeLots >= trade.nLots;
+    bool othersOnEpic = TrackedEpicSize(trade.epic, nTradeID) > 0.0;
 
     Utils::RateLimit(G.lastOrderMs, ORDER_GAP_MS);
 
-    HttpResponse resp;
-    if (!Http::ApiRequest(L"DELETE", "/api/v1/positions/" + trade.dealId, "", resp)) return 0;
-    if (resp.status != 200) {
-        Logger::ToZorro("CapitalCom: close %s failed (HTTP %d): %.200s",
-                        trade.epic.c_str(), resp.status, resp.body.c_str());
-        return 0;
-    }
-
-    std::string dealRef = Json::GetString(resp.body, "dealReference");
-    std::string dealId, reason;
     double level = 0.0;
-    if (!dealRef.empty() && !WaitConfirm(dealRef, dealId, level, reason)) {
-        Logger::ToZorro("CapitalCom: close rejected: %s", reason.c_str());
-        return 0;
+    if (fullClose && !othersOnEpic) {
+        // simple case: this trade IS the whole broker position -> DELETE
+        HttpResponse resp;
+        if (!Http::ApiRequest(L"DELETE", "/api/v1/positions/" + trade.dealId, "", resp)) return 0;
+        if (resp.status != 200) {
+            Logger::ToZorro("CapitalCom: close %s failed (HTTP %d): %.200s",
+                            trade.epic.c_str(), resp.status, resp.body.c_str());
+            return 0;
+        }
+        std::string dealRef = Json::GetString(resp.body, "dealReference");
+        std::string dealId, reason;
+        if (!dealRef.empty() && !WaitConfirm(dealRef, dealId, level, reason)) {
+            Logger::ToZorro("CapitalCom: close rejected: %s", reason.c_str());
+            return 0;
+        }
+    } else {
+        // Netting partial close / closing one of several trades sharing the
+        // broker position: open opposite direction with the partial size.
+        // (Capital.com DELETE ignores a size body and closes everything;
+        // hedgingMode=false nets the opposite trade against the position.)
+        double closeSize = closeLots * G.amountPerLot;
+        char body[256];
+        sprintf_s(body, "{\"epic\":\"%s\",\"direction\":\"%s\",\"size\":%.6f}",
+                  trade.epic.c_str(), trade.direction == 0 ? "SELL" : "BUY", closeSize);
+        HttpResponse resp;
+        if (!Http::ApiRequest(L"POST", "/api/v1/positions", body, resp)) return 0;
+        if (resp.status != 200) {
+            Logger::ToZorro("CapitalCom: partial close %s failed (HTTP %d): %.200s",
+                            trade.epic.c_str(), resp.status, resp.body.c_str());
+            return 0;
+        }
+        std::string dealRef = Json::GetString(resp.body, "dealReference");
+        std::string dealId, reason;
+        if (!dealRef.empty() && !WaitConfirm(dealRef, dealId, level, reason)) {
+            Logger::ToZorro("CapitalCom: partial close rejected: %s", reason.c_str());
+            return 0;
+        }
+        // remaining broker position got a NEW dealId -> re-map all epic trades
+        SyncEpicDealId(trade.epic);
     }
 
+    double closedSize = closeLots * G.amountPerLot;
     double profit = (trade.direction == 0)
-        ? (level - trade.openPrice) * trade.size
-        : (trade.openPrice - level) * trade.size;
+        ? (level - trade.openPrice) * closedSize
+        : (trade.openPrice - level) * closedSize;
 
+    int returnId = nTradeID;
     {
         CsLock lock(G.csState);
         auto it = G.trades.find(nTradeID);
         if (it != G.trades.end()) {
-            it->second.open = false;
-            it->second.closePrice = level;
-            it->second.profit = profit;
+            if (fullClose) {
+                it->second.open = false;
+                it->second.closePrice = level;
+                it->second.profit = profit;
+            } else {
+                // split: old trade books the closed part, new id carries the rest
+                TradeInfo rest = it->second;
+                rest.zorroId = G.nextZorroId++;
+                rest.nLots = trade.nLots - closeLots;
+                rest.size = rest.nLots * G.amountPerLot;
+                G.trades[rest.zorroId] = rest;
+                it->second.open = false;
+                it->second.closePrice = level;
+                it->second.profit = profit;
+                it->second.nLots = closeLots;
+                it->second.size = closedSize;
+                returnId = rest.zorroId;  // Zorro: ID of the remaining trade
+            }
         }
     }
 
     if (pClose)  *pClose = level;
     if (pProfit) *pProfit = profit;   // approximate, in quote currency
-    if (pFill)   *pFill = trade.nLots * (nAmount < 0 ? -1 : 1);
-    Logger::Log("SELL2: closed trade %d (%s) level=%.5f", nTradeID, trade.epic.c_str(), level);
-    return nTradeID;
+    if (pFill)   *pFill = closeLots;
+    Logger::Log("SELL2: closed %d lots of trade %d (%s) level=%.5f%s",
+                closeLots, nTradeID, trade.epic.c_str(), level,
+                fullClose ? "" : " (partial)");
+    return returnId;
 }
 
-// Trade status: GET /api/v1/positions/{dealId}
+// Trade status. Returns lots (always positive), 0 = pending, -1 = closed.
 DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
                         double* pCost, double* pProfit) {
     TradeInfo trade;
     {
         CsLock lock(G.csState);
         auto it = G.trades.find(nTradeID);
-        if (it == G.trades.end()) return 0;  // NAY handled by Zorro as unknown
+        if (it == G.trades.end()) return -1;  // unknown = closed
         trade = it->second;
     }
 
@@ -178,33 +317,114 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
         if (pOpen)   *pOpen = trade.openPrice;
         if (pClose)  *pClose = trade.closePrice;
         if (pProfit) *pProfit = trade.profit;
-        return -trade.nLots;  // negative = position closed
+        return -1;  // closed -> Zorro books P&L
+    }
+
+    // Pending working order: filled, still waiting, or cancelled?
+    if (trade.pending) {
+        HttpResponse resp;
+        if (!Http::ApiRequest(L"GET", "/api/v1/workingorders", "", resp)) return 0;
+        if (resp.status == 200) {
+            std::string arr = Json::GetRaw(resp.body, "workingOrders");
+            for (const std::string& elem : Json::ArrayElements(arr)) {
+                if (Json::GetString(elem, "dealId") == trade.dealId)
+                    return 0;  // still pending
+            }
+        }
+        // order gone from the book: filled if the epic position grew to cover it
+        std::string posDealId;
+        double posSize = 0, level = 0, upl = 0;
+        int posDir = 0;
+        bool hasPos = FetchEpicPosition(trade.epic, posDealId, posSize, posDir, level, upl);
+        double expected = TrackedEpicSize(trade.epic, nTradeID) + trade.size;
+        if (hasPos && posSize >= expected - 1e-9) {
+            CsLock lock(G.csState);
+            auto it = G.trades.find(nTradeID);
+            if (it != G.trades.end()) {
+                it->second.pending = false;
+                it->second.dealId = posDealId;
+                // filled at the limit level or better; keep openPrice = limit
+            }
+            // netting may have changed the shared dealId for everyone
+            for (auto& kv : G.trades) {
+                TradeInfo& t = kv.second;
+                if (t.open && !t.pending && t.epic == trade.epic) t.dealId = posDealId;
+            }
+            Logger::Log("TRADE: pending order %d filled -> dealId=%s", nTradeID, posDealId.c_str());
+            if (pOpen) *pOpen = trade.openPrice;
+            return trade.nLots;
+        }
+        // cancelled/expired on server
+        CsLock lock(G.csState);
+        auto it = G.trades.find(nTradeID);
+        if (it != G.trades.end()) it->second.open = false;
+        Logger::Log("TRADE: pending order %d cancelled on server", nTradeID);
+        return -1;
     }
 
     HttpResponse resp;
     if (!Http::ApiRequest(L"GET", "/api/v1/positions/" + trade.dealId, "", resp)) return 0;
     if (resp.status == 404) {
-        // closed outside Zorro (SL/TP hit, manual close)
-        CsLock lock(G.csState);
-        auto it = G.trades.find(nTradeID);
-        if (it != G.trades.end()) it->second.open = false;
+        // closed outside Zorro (SL/TP hit, manual close) - or dealId changed
+        // by a netting operation; try to re-sync before declaring it dead
+        SyncEpicDealId(trade.epic);
+        {
+            CsLock lock(G.csState);
+            auto it = G.trades.find(nTradeID);
+            if (it != G.trades.end() && it->second.dealId != trade.dealId)
+                return it->second.nLots;  // re-mapped, still open
+            if (it != G.trades.end()) it->second.open = false;
+        }
         if (pOpen) *pOpen = trade.openPrice;
         Logger::Log("TRADE: %d (%s) closed on server", nTradeID, trade.dealId.c_str());
-        return -trade.nLots;
+        return -1;
     }
     if (resp.status != 200) return 0;
 
     std::string pos = Json::GetRaw(resp.body, "position");
     std::string mkt = Json::GetRaw(resp.body, "market");
     double level = pos.empty() ? trade.openPrice : Json::GetNumber(pos, "level", trade.openPrice);
-    double upl   = pos.empty() ? 0.0 : Json::GetNumber(pos, "upl");
+    double posSize = pos.empty() ? trade.size : Json::GetNumber(pos, "size", trade.size);
+    double upl = pos.empty() ? 0.0 : Json::GetNumber(pos, "upl");
 
-    if (pOpen)   *pOpen = level;
-    if (pProfit) *pProfit = upl;
-    if (pClose && !mkt.empty()) {
-        // closing price: bid for long, offer for short
-        *pClose = (trade.direction == 0) ? Json::GetNumber(mkt, "bid")
-                                         : Json::GetNumber(mkt, "offer");
+    double closePrice = 0.0;
+    if (!mkt.empty())
+        closePrice = (trade.direction == 0) ? Json::GetNumber(mkt, "bid")
+                                            : Json::GetNumber(mkt, "offer");
+
+    if (pOpen)  *pOpen = trade.openPrice;
+    if (pClose && closePrice > 0) *pClose = closePrice;
+    if (pProfit) {
+        // upl is for the whole (possibly shared) broker position; use the
+        // per-trade share when several trades net into one position
+        if (posSize > 0 && trade.size < posSize - 1e-9)
+            *pProfit = upl * (trade.size / posSize);
+        else
+            *pProfit = upl;
     }
     return trade.nLots;
 }
+
+namespace Trading {
+
+int CancelPending(int tradeId) {
+    TradeInfo trade;
+    {
+        CsLock lock(G.csState);
+        auto it = G.trades.find(tradeId);
+        if (it == G.trades.end() || !it->second.open || !it->second.pending) return 0;
+        trade = it->second;
+    }
+    Utils::RateLimit(G.lastOrderMs, ORDER_GAP_MS);
+    HttpResponse resp;
+    if (!Http::ApiRequest(L"DELETE", "/api/v1/workingorders/" + trade.dealId, "", resp))
+        return 0;
+    if (resp.status != 200 && resp.status != 404) return 0;
+    CsLock lock(G.csState);
+    auto it = G.trades.find(tradeId);
+    if (it != G.trades.end()) it->second.open = false;
+    Logger::Log("DO_CANCEL: order %d (%s) cancelled", tradeId, trade.dealId.c_str());
+    return 1;
+}
+
+} // namespace Trading

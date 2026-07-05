@@ -47,7 +47,7 @@ struct MarketInfo {
 // Trade/position info
 struct TradeInfo {
     int zorroId = 0;
-    std::string dealId;        // permanent deal id
+    std::string dealId;        // position dealId, or working order dealId while pending
     std::string epic;
     double size = 0.0;         // broker units (already amountPerLot-scaled)
     int nLots = 0;             // Zorro lots as passed to BrokerBuy2
@@ -56,6 +56,7 @@ struct TradeInfo {
     double closePrice = 0.0;
     double profit = 0.0;
     bool open = true;
+    bool pending = false;      // true = working order (limit/stop) not yet filled
 };
 
 // Central state - single source of truth
@@ -118,7 +119,7 @@ extern State G;
 // Constants
 constexpr int PLUGIN_TYPE = 2;
 constexpr const char* PLUGIN_NAME = "CapitalCom";
-constexpr const char* PLUGIN_VERSION = "1.0.1";
+constexpr const char* PLUGIN_VERSION = "1.1.0";
 constexpr const wchar_t* HOST_DEMO = L"demo-api-capital.backend-capital.com";
 constexpr const wchar_t* HOST_LIVE = L"api-capital.backend-capital.com";
 constexpr ULONGLONG KEEPALIVE_MS = 240000;      // ping if idle > 4 min (session dies at 10)
