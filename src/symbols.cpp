@@ -3,6 +3,7 @@
 #include "json.h"
 #include "logger.h"
 #include "utils.h"
+#include <cmath>
 
 namespace Symbols {
 
@@ -86,5 +87,18 @@ DLLFUNC int BrokerAsset(char* Asset, double* pPrice, double* pSpread,
 
     *pPrice = info.offer;                       // ask
     if (pSpread) *pSpread = info.offer - info.bid;
+
+    // Live parameters from the API - these override the asset list CSV,
+    // so stale CSV numbers self-correct (the Symbol/epic mapping is still
+    // the user's job in the asset list).
+    double pip = 0.0;
+    if (info.decimals > 0 && info.decimals < 10)
+        pip = pow(10.0, -(info.decimals - 1));  // 5 dec -> 0.0001, 3 -> 0.01, 1 -> 1
+    if (pPip && pip > 0) *pPip = pip;
+    if (pLotAmount && info.minSize > 0) *pLotAmount = info.minSize;
+    // pip value only when quote currency == account currency (no FX conversion here)
+    if (pPipCost && pip > 0 && info.minSize > 0 &&
+        !info.currency.empty() && info.currency == G.accountCurrency)
+        *pPipCost = pip * info.minSize;
     return 1;
 }
