@@ -1,0 +1,13 @@
+LIBRARY "CapitalCom"
+EXPORTS
+    BrokerOpen
+    BrokerLogin
+    BrokerLogout
+    BrokerTime
+    BrokerAsset
+    BrokerBuy2
+    BrokerSell2
+    BrokerTrade
+    BrokerAccount
+    BrokerHistory2
+    BrokerCommand

@@ -1,0 +1,14 @@
+Release/
+Debug/
+x64/
+.vs/
+*.user
+*.obj
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.lib
+*.log
+CapitalCom_log.txt
+CapitalCom.ini
