@@ -35,16 +35,17 @@ DLLFUNC int BrokerHistory2(char* Asset, DATE tStart, DATE tEnd,
     int total = 0;
     DATE to = tEnd;
 
-    // Capital.com caps at ~1000 candles per request; page backwards until
-    // nTicks filled or no more data.
-    while (total < nTicks) {
+    // Capital.com caps at ~1000 candles per request. Sending from+to+max
+    // together yields "error.invalid.max.daterange" - so page backwards with
+    // to+max only and stop client-side at tStart.
+    bool reachedStart = false;
+    while (total < nTicks && !reachedStart) {
         int want = nTicks - total;
         if (want > 1000) want = 1000;
 
         char path[512];
-        sprintf_s(path, "/api/v1/prices/%s?resolution=%s&max=%d&from=%s&to=%s",
-                  epic.c_str(), resolution, want,
-                  Utils::DateToIso(tStart).c_str(), Utils::DateToIso(to).c_str());
+        sprintf_s(path, "/api/v1/prices/%s?resolution=%s&max=%d&to=%s",
+                  epic.c_str(), resolution, want, Utils::DateToIso(to).c_str());
 
         HttpResponse resp;
         if (!Http::ApiRequest(L"GET", path, "", resp)) break;
@@ -65,6 +66,7 @@ DLLFUNC int BrokerHistory2(char* Asset, DATE tStart, DATE tEnd,
             if (ts.empty()) ts = Json::GetString(bar, "snapshotTime");
             DATE t = Utils::IsoToDate(ts);
             if (t <= 0.0) continue;
+            if (t < tStart) { reachedStart = true; continue; }
 
             std::string o = Json::GetRaw(bar, "openPrice");
             std::string h = Json::GetRaw(bar, "highPrice");
@@ -83,7 +85,7 @@ DLLFUNC int BrokerHistory2(char* Asset, DATE tStart, DATE tEnd,
             total++;
             added++;
         }
-        if (added == 0) break;
+        if (added == 0 && !reachedStart) break;
 
         // next page: everything strictly before the oldest bar received
         std::string oldestTs = Json::GetString(bars.front(), "snapshotTimeUTC");
