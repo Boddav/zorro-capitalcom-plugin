@@ -4,6 +4,8 @@ Zorro broker plugin DLL a **Capital.com** brókerhez (CFD kereskedés REST API-n
 
 📖 **User guide / Használati útmutató**: [English](docs/USAGE_EN.md) | [Magyar](docs/USAGE_HU.md)
 
+⬇️ **Kész DLL / Prebuilt DLL**: [bin/CapitalCom.dll](bin/CapitalCom.dll) — másold a `Zorro\Plugin\` mappába / copy into `Zorro\Plugin\`
+
 ## Verzió: 1.1.0
 
 - v1.1.0: limit/stop orderek (workingorders) + részleges zárás (netting) + DO_CANCEL
