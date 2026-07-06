@@ -69,17 +69,32 @@ DLLFUNC int BrokerLogout() {
 
 // Returns 0=disconnected, 1=connected/market closed, 2=connected/market open.
 DLLFUNC int BrokerTime(DATE* pTimeGMT) {
+    static ULONGLONG lastTimeLogMs = 0;
+
     if (!G.loggedIn) return 0;
 
     Auth::KeepAlive();  // ping if idle > 4 min (session dies at 10)
 
     HttpResponse resp;
-    if (!Http::Request(L"GET", "/api/v1/time", "", resp, false)) return 0;
-    if (resp.status != 200) return 0;
+    if (!Http::Request(L"GET", "/api/v1/time", "", resp, false)) {
+        Logger::Log("TIME: /time request failed -> return 0 (disconnected)");
+        return 0;
+    }
+    if (resp.status != 200) {
+        Logger::Log("TIME: /time HTTP %d -> return 0", resp.status);
+        return 0;
+    }
 
     long long serverMs = (long long)Json::GetNumber(resp.body, "serverTime");
     if (pTimeGMT && serverMs > 0)
         *pTimeGMT = Utils::UnixMsToDate(serverMs);
+
+    // heartbeat log once a minute so we can see Zorro is polling us
+    ULONGLONG now = GetTickCount64();
+    if (now - lastTimeLogMs > 60000) {
+        lastTimeLogMs = now;
+        Logger::Log("TIME: ok, serverMs=%lld -> return 2 (open)", serverMs);
+    }
     return 2;
 }
 
@@ -87,6 +102,11 @@ DLLFUNC double BrokerCommand(int Command, intptr_t dwParameter) {
     switch (Command) {
         case GET_COMPLIANCE:  return 2;      // no hedging restriction handling
         case GET_BROKERZONE:  return 0;      // UTC
+
+        case GET_SERVERSTATE:
+            // 0 = disconnected, 1 = connected/market closed, 2 = connected+open.
+            // REST has no push connection; logged-in session = market reachable.
+            return G.loggedIn ? 2 : 0;
         case GET_MAXTICKS:    return 1000;   // history bars per request
         case GET_MAXREQUESTS: return 10;     // 10 requests/s
         case GET_HEARTBEAT:   return 240000; // call BrokerTime at least every 4 min
