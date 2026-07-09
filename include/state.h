@@ -119,7 +119,7 @@ extern State G;
 // Constants
 constexpr int PLUGIN_TYPE = 2;
 constexpr const char* PLUGIN_NAME = "CapitalCom";
-constexpr const char* PLUGIN_VERSION = "1.1.3";
+constexpr const char* PLUGIN_VERSION = "1.2.0";
 constexpr const wchar_t* HOST_DEMO = L"demo-api-capital.backend-capital.com";
 constexpr const wchar_t* HOST_LIVE = L"api-capital.backend-capital.com";
 constexpr ULONGLONG KEEPALIVE_MS = 240000;      // ping if idle > 4 min (session dies at 10)

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <vector>
 
 // Poll GET /confirms/{dealReference} until the deal is accepted or rejected.
 // Returns true + fills dealId/level on success.
@@ -167,6 +168,7 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
         t.pending = isPendingOrder;
         G.trades[zorroId] = t;
     }
+    Trading::SaveTrades();
 
     if (isPendingOrder) {
         if (pPrice) *pPrice = dLimit;
@@ -208,9 +210,12 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
                             trade.dealId.c_str(), resp.status);
             return 0;
         }
-        CsLock lock(G.csState);
-        auto it = G.trades.find(nTradeID);
-        if (it != G.trades.end()) it->second.open = false;
+        {
+            CsLock lock(G.csState);
+            auto it = G.trades.find(nTradeID);
+            if (it != G.trades.end()) it->second.open = false;
+        }
+        Trading::SaveTrades();
         Logger::Log("SELL2: cancelled pending order %d (%s)", nTradeID, trade.dealId.c_str());
         return nTradeID;
     }
@@ -295,6 +300,8 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
         }
     }
 
+    Trading::SaveTrades();
+
     if (pClose)  *pClose = level;
     if (pProfit) *pProfit = profit;   // approximate, in quote currency
     if (pFill)   *pFill = closeLots;
@@ -352,14 +359,18 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
                 TradeInfo& t = kv.second;
                 if (t.open && !t.pending && t.epic == trade.epic) t.dealId = posDealId;
             }
+            Trading::SaveTrades();
             Logger::Log("TRADE: pending order %d filled -> dealId=%s", nTradeID, posDealId.c_str());
             if (pOpen) *pOpen = trade.openPrice;
             return trade.nLots;
         }
         // cancelled/expired on server
-        CsLock lock(G.csState);
-        auto it = G.trades.find(nTradeID);
-        if (it != G.trades.end()) it->second.open = false;
+        {
+            CsLock lock(G.csState);
+            auto it = G.trades.find(nTradeID);
+            if (it != G.trades.end()) it->second.open = false;
+        }
+        Trading::SaveTrades();
         Logger::Log("TRADE: pending order %d cancelled on server", nTradeID);
         return -1;
     }
@@ -377,6 +388,7 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
                 return it->second.nLots;  // re-mapped, still open
             if (it != G.trades.end()) it->second.open = false;
         }
+        Trading::SaveTrades();
         if (pOpen) *pOpen = trade.openPrice;
         Logger::Log("TRADE: %d (%s) closed on server", nTradeID, trade.dealId.c_str());
         return -1;
@@ -409,6 +421,92 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
 
 namespace Trading {
 
+static std::string TradesFilePath() {
+    char p[MAX_PATH];
+    sprintf_s(p, "%s\\CapitalCom_trades_%s.csv", G.dllDir, G.accountId.c_str());
+    return p;
+}
+
+void SaveTrades() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, TradesFilePath().c_str(), "w") != 0 || !f) return;
+    fprintf(f, "zorroId,dealId,epic,size,nLots,direction,openPrice,pending\n");
+    {
+        CsLock lock(G.csState);
+        for (auto& kv : G.trades) {
+            const TradeInfo& t = kv.second;
+            if (!t.open) continue;   // closed trades need no resume
+            fprintf(f, "%d,%s,%s,%.6f,%d,%d,%.6f,%d\n",
+                    t.zorroId, t.dealId.c_str(), t.epic.c_str(),
+                    t.size, t.nLots, t.direction, t.openPrice, t.pending ? 1 : 0);
+        }
+    }
+    fclose(f);
+}
+
+void LoadTrades() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, TradesFilePath().c_str(), "r") != 0 || !f) return;
+
+    std::vector<TradeInfo> loaded;
+    char line[512];
+    fgets(line, sizeof(line), f);  // header
+    while (fgets(line, sizeof(line), f)) {
+        TradeInfo t;
+        char dealId[128] = {}, epic[64] = {};
+        int pending = 0;
+        if (sscanf_s(line, "%d,%127[^,],%63[^,],%lf,%d,%d,%lf,%d",
+                     &t.zorroId, dealId, (unsigned)sizeof(dealId),
+                     epic, (unsigned)sizeof(epic),
+                     &t.size, &t.nLots, &t.direction, &t.openPrice, &pending) == 8) {
+            t.dealId = dealId;
+            t.epic = epic;
+            t.pending = pending != 0;
+            t.open = true;
+            loaded.push_back(t);
+        }
+    }
+    fclose(f);
+    if (loaded.empty()) return;
+
+    // Validate against the server: netting = one position per epic.
+    // Adopt the CURRENT dealId (it changes on netting ops); drop dead entries.
+    HttpResponse resp;
+    std::map<std::string, std::string> epicToDealId;
+    if (Http::ApiRequest(L"GET", "/api/v1/positions", "", resp) && resp.status == 200) {
+        for (const std::string& elem : Json::ArrayElements(Json::GetRaw(resp.body, "positions"))) {
+            std::string epic = Json::GetString(elem, "epic");
+            std::string pos = Json::GetRaw(elem, "position");
+            if (!epic.empty() && !pos.empty())
+                epicToDealId[epic] = Json::GetString(pos, "dealId");
+        }
+    }
+    std::map<std::string, bool> orderAlive;
+    if (Http::ApiRequest(L"GET", "/api/v1/workingorders", "", resp) && resp.status == 200) {
+        for (const std::string& elem : Json::ArrayElements(Json::GetRaw(resp.body, "workingOrders")))
+            orderAlive[Json::GetString(elem, "dealId")] = true;
+    }
+
+    int adopted = 0;
+    {
+        CsLock lock(G.csState);
+        for (TradeInfo& t : loaded) {
+            if (t.pending) {
+                if (!orderAlive.count(t.dealId)) continue;  // cancelled/filled offline: drop
+            } else {
+                auto it = epicToDealId.find(t.epic);
+                if (it == epicToDealId.end()) continue;     // closed on server: drop
+                t.dealId = it->second;                      // adopt current dealId
+            }
+            G.trades[t.zorroId] = t;
+            if (t.zorroId >= G.nextZorroId) G.nextZorroId = t.zorroId + 1;
+            adopted++;
+        }
+    }
+    Logger::Log("RESUME: %d/%d trades restored from %s",
+                adopted, (int)loaded.size(), TradesFilePath().c_str());
+}
+
 int CancelPending(int tradeId) {
     TradeInfo trade;
     {
@@ -422,9 +520,12 @@ int CancelPending(int tradeId) {
     if (!Http::ApiRequest(L"DELETE", "/api/v1/workingorders/" + trade.dealId, "", resp))
         return 0;
     if (resp.status != 200 && resp.status != 404) return 0;
-    CsLock lock(G.csState);
-    auto it = G.trades.find(tradeId);
-    if (it != G.trades.end()) it->second.open = false;
+    {
+        CsLock lock(G.csState);
+        auto it = G.trades.find(tradeId);
+        if (it != G.trades.end()) it->second.open = false;
+    }
+    SaveTrades();
     Logger::Log("DO_CANCEL: order %d (%s) cancelled", tradeId, trade.dealId.c_str());
     return 1;
 }

@@ -57,6 +57,9 @@ DLLFUNC int BrokerLogin(char* User, char* Pwd, char* Type, char* Accounts) {
     if (Accounts && !G.accountId.empty())
         strcpy_s(Accounts, 1024, G.accountId.c_str());
 
+    // Restore zorroId <-> dealId mapping so Zorro can resume saved trades
+    Trading::LoadTrades();
+
     Logger::ToZorro("CapitalCom: logged in, account %s (%s), balance %.2f",
                     G.accountId.c_str(), G.accountCurrency.c_str(), G.balance);
     return 1;
