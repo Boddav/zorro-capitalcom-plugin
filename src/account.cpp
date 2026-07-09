@@ -27,20 +27,23 @@ DLLFUNC int BrokerAccount(char* Account, double* pdBalance,
     std::string bal = Json::GetRaw(match, "balance");
     if (bal.empty()) return 0;
 
-    double balance    = Json::GetNumber(bal, "balance");
+    // NOTE (verified against the platform UI): the API "balance" field is the
+    // EQUITY (cash + unrealized P/L), not the cash balance!
+    //   cash   = balance - profitLoss
+    //   margin = balance - available
+    double equity     = Json::GetNumber(bal, "balance");
     double profitLoss = Json::GetNumber(bal, "profitLoss");
     double available  = Json::GetNumber(bal, "available");
 
     {
         CsLock lock(G.csState);
-        G.balance = balance;
+        G.balance = equity;
         G.profitLoss = profitLoss;
         G.available = available;
     }
 
-    if (pdBalance)  *pdBalance = balance;
+    if (pdBalance)  *pdBalance = equity - profitLoss;   // cash; Zorro adds TradeVal itself
     if (pdTradeVal) *pdTradeVal = profitLoss;
-    // used margin = equity - available
-    if (pdMarginVal) *pdMarginVal = balance + profitLoss - available;
+    if (pdMarginVal) *pdMarginVal = equity - available;
     return 1;
 }

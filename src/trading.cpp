@@ -146,7 +146,9 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
     std::string dealId, reason;
     double level = 0.0;
     if (!WaitConfirm(dealRef, dealId, level, reason)) {
-        Logger::ToZorro("CapitalCom: %s order rejected: %s", epic.c_str(), reason.c_str());
+        Logger::ToZorro("CapitalCom: %s order rejected: %s (size=%.4f%s)",
+                        epic.c_str(), reason.c_str(), size,
+                        isPendingOrder ? ", pending" : "");
         return 0;
     }
 
