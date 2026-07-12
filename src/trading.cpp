@@ -85,6 +85,14 @@ static void SyncEpicDealId(const std::string& epic) {
     }
 }
 
+// Zorro amount convention: when LotAmount >= 1 (SET_AMOUNT >= 1), nAmount
+// already arrives in broker units (lots * LotAmount) - do NOT multiply again.
+// Only for fractional lot amounts (SET_AMOUNT < 1) is nAmount a count of
+// SET_AMOUNT-sized units. Getting this wrong = 100x oversized FX orders!
+static double UnitFactor() {
+    return (G.amountPerLot > 0.0 && G.amountPerLot < 1.0) ? G.amountPerLot : 1.0;
+}
+
 // Sum of open (non-pending) tracked broker size on this epic
 static double TrackedEpicSize(const std::string& epic, int excludeZorroId = 0) {
     CsLock lock(G.csState);
@@ -104,7 +112,7 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
 
     std::string epic = Utils::AssetToEpic(Asset);
     bool isBuy = nAmount > 0;
-    double size = fabs((double)nAmount) * G.amountPerLot;
+    double size = fabs((double)nAmount) * UnitFactor();
 
     char body[512];
     int len;
@@ -248,7 +256,7 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
         // broker position: open opposite direction with the partial size.
         // (Capital.com DELETE ignores a size body and closes everything;
         // hedgingMode=false nets the opposite trade against the position.)
-        double closeSize = closeLots * G.amountPerLot;
+        double closeSize = closeLots * UnitFactor();
         char body[256];
         sprintf_s(body, "{\"epic\":\"%s\",\"direction\":\"%s\",\"size\":%.6f}",
                   trade.epic.c_str(), trade.direction == 0 ? "SELL" : "BUY", closeSize);
@@ -269,7 +277,7 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
         SyncEpicDealId(trade.epic);
     }
 
-    double closedSize = closeLots * G.amountPerLot;
+    double closedSize = closeLots * UnitFactor();
     double profit = (trade.direction == 0)
         ? (level - trade.openPrice) * closedSize
         : (trade.openPrice - level) * closedSize;
@@ -288,7 +296,7 @@ DLLFUNC int BrokerSell2(int nTradeID, int nAmount, double Limit,
                 TradeInfo rest = it->second;
                 rest.zorroId = G.nextZorroId++;
                 rest.nLots = trade.nLots - closeLots;
-                rest.size = rest.nLots * G.amountPerLot;
+                rest.size = rest.nLots * UnitFactor();
                 G.trades[rest.zorroId] = rest;
                 it->second.open = false;
                 it->second.closePrice = level;
